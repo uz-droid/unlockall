@@ -1,0 +1,1439 @@
+-- ============================================================
+--  Unlock All - Cosmetic Manager  (Crash-safe rewrite v3 — no hookmetamethod)
+-- ============================================================
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService       = game:GetService("HttpService")
+local TweenService      = game:GetService("TweenService")
+local UserInputService  = game:GetService("UserInputService")
+local CoreGui           = game:GetService("CoreGui")
+local RunService        = game:GetService("RunService")
+
+local player      = Players.LocalPlayer
+local controllers = player.PlayerScripts.Controllers
+
+-- ════════════════════════════════════════════════════════════
+--  SAFE MODULE LOADER
+-- ════════════════════════════════════════════════════════════
+local EnumLibrary, CosmeticLibrary, ItemLibrary, DataController
+
+pcall(function()
+    EnumLibrary = require(ReplicatedStorage.Modules:WaitForChild("EnumLibrary", 5))
+    if EnumLibrary and EnumLibrary.WaitForEnumBuilder then
+        pcall(function() EnumLibrary:WaitForEnumBuilder() end)
+    end
+end)
+
+pcall(function()
+    CosmeticLibrary = require(ReplicatedStorage.Modules:WaitForChild("CosmeticLibrary", 5))
+end)
+
+pcall(function()
+    ItemLibrary = require(ReplicatedStorage.Modules:WaitForChild("ItemLibrary", 5))
+end)
+
+pcall(function()
+    DataController = require(controllers:WaitForChild("PlayerDataController", 5))
+end)
+
+if not CosmeticLibrary or not DataController then
+    warn("[UnlockAll] Critical modules failed to load. Script aborted.")
+    return
+end
+
+-- ════════════════════════════════════════════════════════════
+--  STATE
+-- ════════════════════════════════════════════════════════════
+local equipped        = {}
+local favorites       = {}
+local lastUsedWeapon  = nil
+local constructingWeapon = nil
+local viewingProfile  = nil
+local uiVisible       = false
+
+local selectedWeapon   = nil
+local selectedCategory = "Skin"
+local searchQuery      = ""
+local onlyShowFavorites = false
+local autoEquipEnabled  = false
+local randomizeOnSpawn  = false
+
+local CATEGORIES = {"Skin", "Wrap", "Charm", "Finisher"}
+local SAVE_FILE  = "unlockall/config.json"
+local TOGGLE_KEY = Enum.KeyCode.RightShift
+
+-- ════════════════════════════════════════════════════════════
+--  CACHED DATA
+-- ════════════════════════════════════════════════════════════
+local weaponCache   = nil
+local cosmeticCache = {}
+
+local function buildWeaponCache()
+    weaponCache = {}
+    pcall(function()
+        if not ItemLibrary then return end
+
+        -- Try every known table key that games use for weapon data
+        local source =
+            ItemLibrary.Weapons     or
+            ItemLibrary.Items       or
+            ItemLibrary.WeaponData  or
+            ItemLibrary.WeaponItems or
+            ItemLibrary.Data        or
+            nil
+
+        -- If none of those exist, check if the module itself is the table
+        -- (some games do: local IL = require(ItemLibrary); IL["SwordName"] = {...})
+        if not source then
+            local t = type(ItemLibrary)
+            if t == "table" then source = ItemLibrary end
+        end
+
+        if not source then
+            warn("[UnlockAll] Could not locate weapon table in ItemLibrary")
+            return
+        end
+
+        for name, data in pairs(source) do
+            -- Only add string keys that look like weapon names (skip numeric/meta keys)
+            if type(name) == "string" and type(data) == "table" then
+                table.insert(weaponCache, name)
+            end
+        end
+    end)
+    table.sort(weaponCache)
+    print("[UnlockAll] Weapon cache built: " .. #weaponCache .. " weapons found")
+end
+
+-- Resolved once so every buildCosmeticCache call uses the same source
+local _cosmeticSource = nil
+local function getCosmeticSource()
+    if _cosmeticSource then return _cosmeticSource end
+    pcall(function()
+        if not CosmeticLibrary then return end
+        _cosmeticSource =
+            CosmeticLibrary.Cosmetics     or
+            CosmeticLibrary.Items         or
+            CosmeticLibrary.CosmeticData  or
+            CosmeticLibrary.CosmeticItems or
+            CosmeticLibrary.Data          or
+            nil
+        -- Module itself may be the flat cosmetic table
+        if not _cosmeticSource and type(CosmeticLibrary) == "table" then
+            _cosmeticSource = CosmeticLibrary
+        end
+        if not _cosmeticSource then
+            warn("[UnlockAll] Could not locate cosmetic table in CosmeticLibrary")
+        end
+    end)
+    return _cosmeticSource
+end
+
+local function buildCosmeticCache(category)
+    local list = {}
+    pcall(function()
+        local source = getCosmeticSource()
+        if not source then return end
+        for name, data in pairs(source) do
+            if type(name) ~= "string" or type(data) ~= "table" then continue end
+            local t = data.Type or data.CosmeticType or data.Category
+            local match = t == category
+                       or (category == "Skin" and (t == nil or t == "Skin"))
+            if match then
+                table.insert(list, {Name = name, Data = data})
+            end
+        end
+    end)
+    table.sort(list, function(a, b) return a.Name < b.Name end)
+    cosmeticCache[category] = list
+end
+
+local function getCosmeticsForDisplay(category)
+    if not cosmeticCache[category] then
+        buildCosmeticCache(category)
+    end
+    local out = {}
+    for _, c in ipairs(cosmeticCache[category]) do
+        local isFav = selectedWeapon
+            and favorites[selectedWeapon]
+            and favorites[selectedWeapon][c.Name] or false
+        table.insert(out, {Name = c.Name, Data = c.Data, IsFavorite = isFav})
+    end
+    table.sort(out, function(a, b)
+        if a.IsFavorite ~= b.IsFavorite then return a.IsFavorite end
+        return a.Name < b.Name
+    end)
+    return out
+end
+
+-- ════════════════════════════════════════════════════════════
+--  UTILITY
+-- ════════════════════════════════════════════════════════════
+local function cloneCosmetic(name, cosmeticType, options)
+    local source = getCosmeticSource()
+    if not source then return nil end
+    local base = source[name]
+    if not base then return nil end
+
+    local data = {}
+    for k, v in pairs(base) do data[k] = v end
+    data.Name = name
+    data.Type = data.Type or cosmeticType
+    data.Seed = options and options.seed or math.random(1, 1000000)
+
+    if EnumLibrary then
+        pcall(function()
+            local id = EnumLibrary:ToEnum(name)
+            -- FIX: guard against nil enum before writing
+            if id ~= nil then
+                data.Enum     = id
+                data.ObjectID = data.ObjectID or id
+            end
+        end)
+    end
+
+    if options then
+        if options.inverted      ~= nil then data.Inverted         = options.inverted      end
+        if options.favoritesOnly ~= nil then data.OnlyUseFavorites = options.favoritesOnly end
+    end
+
+    return data
+end
+
+-- ════════════════════════════════════════════════════════════
+--  CONFIG
+-- ════════════════════════════════════════════════════════════
+local function saveConfig()
+    task.spawn(function()
+        if not writefile then return end
+        pcall(function()
+            local cfg = {
+                equipped  = {},
+                favorites = favorites,
+                settings  = {
+                    autoEquip         = autoEquipEnabled,
+                    randomizeOnSpawn  = randomizeOnSpawn,
+                    onlyShowFavorites = onlyShowFavorites,
+                }
+            }
+            for weapon, cats in pairs(equipped) do
+                cfg.equipped[weapon] = {}
+                for cat, cd in pairs(cats) do
+                    if cd and cd.Name then
+                        cfg.equipped[weapon][cat] = {
+                            name          = cd.Name,
+                            seed          = cd.Seed,
+                            inverted      = cd.Inverted,
+                            favoritesOnly = cd.OnlyUseFavorites,
+                        }
+                    end
+                end
+            end
+            makefolder("unlockall")
+            writefile(SAVE_FILE, HttpService:JSONEncode(cfg))
+        end)
+    end)
+end
+
+local function loadConfig()
+    if not readfile or not isfile or not isfile(SAVE_FILE) then return end
+    pcall(function()
+        local cfg = HttpService:JSONDecode(readfile(SAVE_FILE))
+        if cfg.equipped then
+            for weapon, cats in pairs(cfg.equipped) do
+                equipped[weapon] = {}
+                for cat, cd in pairs(cats) do
+                    local cloned = cloneCosmetic(cd.name, cat, {
+                        inverted      = cd.inverted,
+                        favoritesOnly = cd.favoritesOnly,
+                        seed          = cd.seed,
+                    })
+                    if cloned then equipped[weapon][cat] = cloned end
+                end
+            end
+        end
+        favorites = cfg.favorites or {}
+        if cfg.settings then
+            autoEquipEnabled  = cfg.settings.autoEquip         or false
+            randomizeOnSpawn  = cfg.settings.randomizeOnSpawn  or false
+            onlyShowFavorites = cfg.settings.onlyShowFavorites or false
+        end
+    end)
+end
+
+-- ════════════════════════════════════════════════════════════
+--  GAME LOGIC
+-- ════════════════════════════════════════════════════════════
+local function refreshWeaponData()
+    task.spawn(function()
+        pcall(function()
+            DataController.CurrentData:Replicate("WeaponInventory")
+        end)
+    end)
+end
+
+local function equipCosmetic(weapon, category, cosmeticName)
+    if not weapon or weapon == "" then return false end
+    equipped[weapon] = equipped[weapon] or {}
+
+    if not cosmeticName or cosmeticName == "None" or cosmeticName == "" then
+        equipped[weapon][category] = nil
+    else
+        local cloned = cloneCosmetic(cosmeticName, category)
+        if not cloned then return false end
+        equipped[weapon][category] = cloned
+    end
+
+    saveConfig()
+    refreshWeaponData()
+    return true
+end
+
+local function toggleFavorite(cosmeticName)
+    if not selectedWeapon then return end
+    favorites[selectedWeapon] = favorites[selectedWeapon] or {}
+    if favorites[selectedWeapon][cosmeticName] then
+        favorites[selectedWeapon][cosmeticName] = nil
+    else
+        favorites[selectedWeapon][cosmeticName] = true
+    end
+    saveConfig()
+    task.spawn(function()
+        pcall(function() DataController.CurrentData:Replicate("FavoritedCosmetics") end)
+    end)
+end
+
+local function randomizeAllCosmetics()
+    task.spawn(function()
+        pcall(function()
+            if not weaponCache or #weaponCache == 0 then buildWeaponCache() end
+            if #weaponCache == 0 then
+                warn("[UnlockAll] Randomize: weapon cache is empty, cannot randomize")
+                return
+            end
+            -- Pre-build all category caches before the loop
+            for _, cat in ipairs(CATEGORIES) do
+                if not cosmeticCache[cat] or #cosmeticCache[cat] == 0 then
+                    buildCosmeticCache(cat)
+                end
+            end
+            local count = 0
+            for _, weapon in ipairs(weaponCache) do
+                equipped[weapon] = equipped[weapon] or {}
+                for _, cat in ipairs(CATEGORIES) do
+                    local pool = cosmeticCache[cat]
+                    if pool and #pool > 0 then
+                        local pick   = pool[math.random(1, #pool)]
+                        local cloned = cloneCosmetic(pick.Name, cat)
+                        if cloned then
+                            equipped[weapon][cat] = cloned
+                            count += 1
+                        end
+                    end
+                end
+            end
+            print("[UnlockAll] Randomized " .. count .. " cosmetics across " .. #weaponCache .. " weapons")
+            saveConfig()
+            refreshWeaponData()
+        end)
+    end)
+end
+
+-- ════════════════════════════════════════════════════════════
+--  COLORS / THEME
+-- ════════════════════════════════════════════════════════════
+local C = {
+    BG       = Color3.fromRGB(14, 14, 20),
+    PANEL    = Color3.fromRGB(22, 22, 32),
+    CARD     = Color3.fromRGB(30, 30, 44),
+    INPUT    = Color3.fromRGB(38, 38, 55),
+    ACCENT   = Color3.fromRGB(99, 102, 241),
+    ACCENTHI = Color3.fromRGB(120, 122, 255),
+    TEXT     = Color3.fromRGB(225, 225, 245),
+    MUTED    = Color3.fromRGB(120, 120, 155),
+    SUCCESS  = Color3.fromRGB(52, 199, 89),
+    DANGER   = Color3.fromRGB(235, 64, 52),
+    GOLD     = Color3.fromRGB(255, 214, 10),
+    WARN     = Color3.fromRGB(255, 179, 46),
+    BORDER   = Color3.fromRGB(55, 55, 80),
+}
+
+-- ════════════════════════════════════════════════════════════
+--  UI HELPERS
+-- ════════════════════════════════════════════════════════════
+local function corner(p, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 8)
+    c.Parent = p
+end
+
+local function pad(p, t, r, b, l)
+    local u = Instance.new("UIPadding")
+    u.PaddingTop    = UDim.new(0, t or 0)
+    u.PaddingRight  = UDim.new(0, r or 0)
+    u.PaddingBottom = UDim.new(0, b or 0)
+    u.PaddingLeft   = UDim.new(0, l or 0)
+    u.Parent = p
+end
+
+local function stroke(p, color, thick)
+    local s = Instance.new("UIStroke")
+    s.Color           = color or C.BORDER
+    s.Thickness       = thick or 1
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent          = p
+    return s
+end
+
+local function quickHover(b, norm, hi)
+    b.MouseEnter:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.12), {BackgroundColor3 = hi}):Play()
+    end)
+    b.MouseLeave:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.12), {BackgroundColor3 = norm}):Play()
+    end)
+end
+
+-- ════════════════════════════════════════════════════════════
+--  UI BUILD
+-- ════════════════════════════════════════════════════════════
+local updateCosmeticList
+local statusLbl, statusBar
+local ScreenGui, MainFrame, CosmeticList
+local WeaponDropdownBtn, WeaponDropdownFrame, weaponDropdownOpen
+
+local function createUI()
+
+    -- ── ScreenGui ──────────────────────────────────────────
+    ScreenGui = Instance.new("ScreenGui")
+    ScreenGui.Name           = "UnlockAllUI"
+    ScreenGui.ResetOnSpawn   = false
+    ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    ScreenGui.IgnoreGuiInset = true
+    ScreenGui.DisplayOrder   = 999
+
+    local ok = pcall(function() ScreenGui.Parent = CoreGui end)
+    if not ok or not ScreenGui.Parent then
+        ScreenGui.Parent = player:WaitForChild("PlayerGui")
+    end
+
+    -- ── Main Frame ─────────────────────────────────────────
+    MainFrame = Instance.new("Frame")
+    MainFrame.Name             = "MainFrame"
+    MainFrame.Size             = UDim2.new(0, 640, 0, 420)
+    MainFrame.Position         = UDim2.new(0.5, -320, 0.5, -210)
+    MainFrame.BackgroundColor3 = C.BG
+    MainFrame.BorderSizePixel  = 0
+    MainFrame.Visible          = false
+    MainFrame.Active           = true
+    MainFrame.Parent           = ScreenGui
+    corner(MainFrame, 10)
+    stroke(MainFrame, C.BORDER, 1)
+
+    -- ── Title bar ──────────────────────────────────────────
+    local titleBar = Instance.new("Frame")
+    titleBar.Size             = UDim2.new(1, 0, 0, 44)
+    titleBar.BackgroundColor3 = C.PANEL
+    titleBar.BorderSizePixel  = 0
+    titleBar.Parent           = MainFrame
+    corner(titleBar, 10)
+
+    local tf = Instance.new("Frame")
+    tf.Size             = UDim2.new(1,0,0,10)
+    tf.Position         = UDim2.new(0,0,1,-10)
+    tf.BackgroundColor3 = C.PANEL
+    tf.BorderSizePixel  = 0
+    tf.Parent           = titleBar
+
+    local dot = Instance.new("Frame")
+    dot.Size             = UDim2.new(0,4,0,22)
+    dot.Position         = UDim2.new(0,12,0.5,-11)
+    dot.BackgroundColor3 = C.ACCENT
+    dot.BorderSizePixel  = 0
+    dot.Parent           = titleBar
+    corner(dot, 2)
+
+    local titleLbl = Instance.new("TextLabel")
+    titleLbl.Size                 = UDim2.new(1,-110,1,0)
+    titleLbl.Position             = UDim2.new(0,24,0,0)
+    titleLbl.BackgroundTransparency = 1
+    titleLbl.Text                 = "Unlock All  ·  Cosmetic Manager"
+    titleLbl.TextSize             = 14
+    titleLbl.TextColor3           = C.TEXT
+    titleLbl.Font                 = Enum.Font.GothamBold
+    titleLbl.TextXAlignment       = Enum.TextXAlignment.Left
+    titleLbl.Parent               = titleBar
+
+    local function hdrBtn(offsetX, bg, txt)
+        local b = Instance.new("TextButton")
+        b.Size             = UDim2.new(0,26,0,26)
+        b.Position         = UDim2.new(1,offsetX,0.5,-13)
+        b.BackgroundColor3 = bg
+        b.Text             = txt
+        b.TextColor3       = C.TEXT
+        b.TextSize         = 12
+        b.Font             = Enum.Font.GothamBold
+        b.AutoButtonColor  = false
+        b.Parent           = titleBar
+        corner(b, 6)
+        return b
+    end
+    local closeBtn = hdrBtn(-8,  C.DANGER, "✕")
+    local minBtn   = hdrBtn(-40, C.INPUT,  "−")
+    quickHover(closeBtn, C.DANGER, Color3.fromRGB(255,90,80))
+    quickHover(minBtn,   C.INPUT,  C.CARD)
+
+    -- ── Content ─────────────────────────────────────────────
+    local content = Instance.new("Frame")
+    content.Size                = UDim2.new(1,-14,1,-52)
+    content.Position            = UDim2.new(0,7,0,47)
+    content.BackgroundTransparency = 1
+    content.Parent              = MainFrame
+
+    -- ════════════════════════════════════════════════════════
+    --  LEFT PANEL
+    -- ════════════════════════════════════════════════════════
+    local left = Instance.new("Frame")
+    left.Size             = UDim2.new(0,178,1,0)
+    left.BackgroundColor3 = C.PANEL
+    left.BorderSizePixel  = 0
+    left.Parent           = content
+    corner(left, 8)
+    pad(left, 10, 8, 10, 8)
+
+    local leftLL = Instance.new("UIListLayout")
+    leftLL.Padding    = UDim.new(0,6)
+    leftLL.SortOrder  = Enum.SortOrder.LayoutOrder
+    leftLL.Parent     = left
+
+    local function secLabel(txt, order)
+        local l = Instance.new("TextLabel")
+        l.Size             = UDim2.new(1,0,0,14)
+        l.BackgroundTransparency = 1
+        l.Text             = txt:upper()
+        l.TextSize         = 9
+        l.TextColor3       = C.MUTED
+        l.Font             = Enum.Font.GothamBold
+        l.TextXAlignment   = Enum.TextXAlignment.Left
+        l.LayoutOrder      = order
+        l.Parent           = left
+    end
+
+    secLabel("Weapon", 1)
+
+    WeaponDropdownBtn = Instance.new("TextButton")
+    WeaponDropdownBtn.Size             = UDim2.new(1,0,0,30)
+    WeaponDropdownBtn.BackgroundColor3 = C.INPUT
+    WeaponDropdownBtn.Text             = "Select weapon…"
+    WeaponDropdownBtn.TextColor3       = C.MUTED
+    WeaponDropdownBtn.TextSize         = 11
+    WeaponDropdownBtn.Font             = Enum.Font.Gotham
+    WeaponDropdownBtn.AutoButtonColor  = false
+    WeaponDropdownBtn.TextTruncate     = Enum.TextTruncate.AtEnd
+    WeaponDropdownBtn.LayoutOrder      = 2
+    WeaponDropdownBtn.Parent           = left
+    corner(WeaponDropdownBtn, 6)
+    pad(WeaponDropdownBtn, 0, 28, 0, 8)
+    stroke(WeaponDropdownBtn, C.BORDER, 1)
+
+    local ddArrow = Instance.new("TextLabel")
+    ddArrow.Size                = UDim2.new(0,22,1,0)
+    ddArrow.Position            = UDim2.new(1,-24,0,0)
+    ddArrow.BackgroundTransparency = 1
+    ddArrow.Text                = "▾"
+    ddArrow.TextSize            = 12
+    ddArrow.TextColor3          = C.MUTED
+    ddArrow.Font                = Enum.Font.GothamBold
+    ddArrow.Parent              = WeaponDropdownBtn
+
+    -- Dropdown popup parented to ScreenGui (avoids clipping)
+    WeaponDropdownFrame = Instance.new("Frame")
+    WeaponDropdownFrame.Size              = UDim2.new(0,178,0,0)
+    WeaponDropdownFrame.BackgroundColor3  = C.INPUT
+    WeaponDropdownFrame.BorderSizePixel   = 0
+    WeaponDropdownFrame.Visible           = false
+    WeaponDropdownFrame.ZIndex            = 20
+    WeaponDropdownFrame.ClipsDescendants  = true
+    WeaponDropdownFrame.Parent            = ScreenGui
+    corner(WeaponDropdownFrame, 6)
+    stroke(WeaponDropdownFrame, C.ACCENT, 1)
+
+    local weaponScroll = Instance.new("ScrollingFrame")
+    weaponScroll.Size                  = UDim2.new(1,0,1,0)
+    weaponScroll.BackgroundTransparency = 1
+    weaponScroll.BorderSizePixel       = 0
+    weaponScroll.ScrollBarThickness    = 3
+    weaponScroll.ScrollBarImageColor3  = C.ACCENT
+    weaponScroll.CanvasSize            = UDim2.new(0,0,0,0)
+    weaponScroll.ZIndex                = 20
+    weaponScroll.Parent                = WeaponDropdownFrame
+
+    local wLL = Instance.new("UIListLayout")
+    wLL.Padding   = UDim.new(0,0)
+    wLL.SortOrder = Enum.SortOrder.LayoutOrder
+    wLL.Parent    = weaponScroll
+
+    secLabel("Category", 3)
+
+    local catHolder = Instance.new("Frame")
+    catHolder.Size                = UDim2.new(1,0,0,0)
+    catHolder.BackgroundTransparency = 1
+    catHolder.LayoutOrder         = 4
+    catHolder.AutomaticSize       = Enum.AutomaticSize.Y
+    catHolder.Parent              = left
+
+    local catLL = Instance.new("UIListLayout")
+    catLL.Padding   = UDim.new(0,3)
+    catLL.SortOrder = Enum.SortOrder.LayoutOrder
+    catLL.Parent    = catHolder
+
+    local catBtns = {}
+    for i, cat in ipairs(CATEGORIES) do
+        local b = Instance.new("TextButton")
+        b.Size             = UDim2.new(1,0,0,28)
+        b.BackgroundColor3 = cat == selectedCategory and C.ACCENT or C.CARD
+        b.Text             = cat
+        b.TextColor3       = C.TEXT
+        b.TextSize         = 11
+        b.Font             = Enum.Font.Gotham
+        b.AutoButtonColor  = false
+        b.LayoutOrder      = i
+        b.Parent           = catHolder
+        corner(b, 5)
+        catBtns[cat] = b
+
+        b.MouseButton1Click:Connect(function()
+            selectedCategory = cat
+            for c2, b2 in pairs(catBtns) do
+                TweenService:Create(b2, TweenInfo.new(0.12), {
+                    BackgroundColor3 = c2 == cat and C.ACCENT or C.CARD
+                }):Play()
+            end
+            updateCosmeticList()
+        end)
+    end
+
+    local div1 = Instance.new("Frame")
+    div1.Size             = UDim2.new(1,0,0,1)
+    div1.BackgroundColor3 = C.BORDER
+    div1.BorderSizePixel  = 0
+    div1.LayoutOrder      = 5
+    div1.Parent           = left
+
+    secLabel("Actions", 6)
+
+    local function makeActionBtn(txt, bg, order)
+        local b = Instance.new("TextButton")
+        b.Size             = UDim2.new(1,0,0,28)
+        b.BackgroundColor3 = bg
+        b.Text             = txt
+        b.TextColor3       = C.TEXT
+        b.TextSize         = 11
+        b.Font             = Enum.Font.Gotham
+        b.AutoButtonColor  = false
+        b.LayoutOrder      = order
+        b.Parent           = left
+        corner(b, 5)
+        quickHover(b, bg, Color3.new(
+            math.min(bg.R+0.08,1),
+            math.min(bg.G+0.08,1),
+            math.min(bg.B+0.08,1)
+        ))
+        return b
+    end
+
+    local randomBtn = makeActionBtn("🎲  Randomize All",  Color3.fromRGB(80,55,130), 7)
+    local clearBtn  = makeActionBtn("🗑  Clear All",       Color3.fromRGB(130,45,45), 8)
+
+    local div2 = Instance.new("Frame")
+    div2.Size             = UDim2.new(1,0,0,1)
+    div2.BackgroundColor3 = C.BORDER
+    div2.BorderSizePixel  = 0
+    div2.LayoutOrder      = 9
+    div2.Parent           = left
+
+    secLabel("Settings", 10)
+
+    local toggleOrder = 11
+    local function makeToggle(labelTxt, default, onChange)
+        local row = Instance.new("Frame")
+        row.Size                = UDim2.new(1,0,0,24)
+        row.BackgroundTransparency = 1
+        row.LayoutOrder         = toggleOrder
+        toggleOrder += 1
+        row.Parent              = left
+
+        local l2 = Instance.new("TextLabel")
+        l2.Size             = UDim2.new(1,-48,1,0)
+        l2.BackgroundTransparency = 1
+        l2.Text             = labelTxt
+        l2.TextSize         = 10
+        l2.TextColor3       = C.MUTED
+        l2.Font             = Enum.Font.Gotham
+        l2.TextXAlignment   = Enum.TextXAlignment.Left
+        l2.Parent           = row
+
+        local val = default
+        local pill = Instance.new("TextButton")
+        pill.Size             = UDim2.new(0,44,0,20)
+        pill.Position         = UDim2.new(1,-44,0.5,-10)
+        pill.BackgroundColor3 = val and C.SUCCESS or C.INPUT
+        pill.Text             = val and "ON" or "OFF"
+        pill.TextColor3       = C.TEXT
+        pill.TextSize         = 9
+        pill.Font             = Enum.Font.GothamBold
+        pill.AutoButtonColor  = false
+        pill.Parent           = row
+        corner(pill, 10)
+
+        pill.MouseButton1Click:Connect(function()
+            val = not val
+            TweenService:Create(pill, TweenInfo.new(0.12), {
+                BackgroundColor3 = val and C.SUCCESS or C.INPUT
+            }):Play()
+            pill.Text = val and "ON" or "OFF"
+            onChange(val)
+        end)
+    end
+
+    makeToggle("Auto-Equip",         autoEquipEnabled,  function(v) autoEquipEnabled  = v; saveConfig() end)
+    makeToggle("Favorites Only",     onlyShowFavorites, function(v) onlyShowFavorites = v; updateCosmeticList(); saveConfig() end)
+    makeToggle("Randomize on Spawn", randomizeOnSpawn,  function(v) randomizeOnSpawn  = v; saveConfig() end)
+
+    -- ════════════════════════════════════════════════════════
+    --  RIGHT PANEL
+    -- ════════════════════════════════════════════════════════
+    local right = Instance.new("Frame")
+    right.Size             = UDim2.new(1,-186,1,0)
+    right.Position         = UDim2.new(0,186,0,0)
+    right.BackgroundColor3 = C.PANEL
+    right.BorderSizePixel  = 0
+    right.Parent           = content
+    corner(right, 8)
+    pad(right, 10, 8, 10, 8)
+
+    local searchBox = Instance.new("TextBox")
+    searchBox.Size               = UDim2.new(1,0,0,30)
+    searchBox.BackgroundColor3   = C.INPUT
+    searchBox.Text               = ""
+    searchBox.PlaceholderText    = "🔍  Search cosmetics…"
+    searchBox.TextColor3         = C.TEXT
+    searchBox.PlaceholderColor3  = C.MUTED
+    searchBox.TextSize           = 11
+    searchBox.Font               = Enum.Font.Gotham
+    searchBox.ClearTextOnFocus   = false
+    searchBox.BorderSizePixel    = 0
+    searchBox.Parent             = right
+    corner(searchBox, 6)
+    pad(searchBox, 0, 8, 0, 10)
+
+    statusBar = Instance.new("Frame")
+    statusBar.Size             = UDim2.new(1,0,0,24)
+    statusBar.Position         = UDim2.new(0,0,0,36)
+    statusBar.BackgroundColor3 = C.CARD
+    statusBar.BorderSizePixel  = 0
+    statusBar.Parent           = right
+    corner(statusBar, 5)
+
+    statusLbl = Instance.new("TextLabel")
+    statusLbl.Size                = UDim2.new(1,0,1,0)
+    statusLbl.BackgroundTransparency = 1
+    statusLbl.Text                = "⚠  Select a weapon first"
+    statusLbl.TextSize            = 10
+    statusLbl.TextColor3          = C.WARN
+    statusLbl.Font                = Enum.Font.Gotham
+    statusLbl.TextXAlignment      = Enum.TextXAlignment.Center
+    statusLbl.Parent              = statusBar
+
+    local function refreshStatus()
+        if selectedWeapon then
+            statusLbl.Text       = "Equipping onto:  " .. selectedWeapon
+            statusLbl.TextColor3 = C.SUCCESS
+        else
+            statusLbl.Text       = "⚠  Select a weapon first"
+            statusLbl.TextColor3 = C.WARN
+        end
+    end
+
+    local listScroll = Instance.new("ScrollingFrame")
+    listScroll.Name                  = "CosmeticList"
+    listScroll.Size                  = UDim2.new(1,0,1,-66)
+    listScroll.Position              = UDim2.new(0,0,0,66)
+    listScroll.BackgroundTransparency = 1
+    listScroll.BorderSizePixel       = 0
+    listScroll.ScrollBarThickness    = 4
+    listScroll.ScrollBarImageColor3  = C.ACCENT
+    listScroll.CanvasSize            = UDim2.new(0,0,0,0)
+    listScroll.Parent                = right
+
+    local listLL = Instance.new("UIListLayout")
+    listLL.Padding   = UDim.new(0,4)
+    listLL.SortOrder = Enum.SortOrder.LayoutOrder
+    listLL.Parent    = listScroll
+
+    CosmeticList = listScroll
+
+    -- ════════════════════════════════════════════════════════
+    --  updateCosmeticList  (batched, cancel-safe)
+    -- ════════════════════════════════════════════════════════
+    local buildId = 0
+
+    updateCosmeticList = function()
+        buildId += 1
+        local myId = buildId
+
+        for _, ch in ipairs(CosmeticList:GetChildren()) do
+            if ch:IsA("Frame") or ch:IsA("TextLabel") then ch:Destroy() end
+        end
+
+        refreshStatus()
+
+        local cosmetics = getCosmeticsForDisplay(selectedCategory)
+        local filtered  = {}
+        for _, c in ipairs(cosmetics) do
+            if onlyShowFavorites and not c.IsFavorite then continue end
+            if searchQuery ~= "" and not c.Name:lower():find(searchQuery, 1, true) then continue end
+            table.insert(filtered, c)
+        end
+
+        if #filtered == 0 then
+            local empty = Instance.new("TextLabel")
+            empty.Size             = UDim2.new(1,0,0,40)
+            empty.BackgroundTransparency = 1
+            empty.Text             = "No cosmetics found"
+            empty.TextSize         = 12
+            empty.TextColor3       = C.MUTED
+            empty.Font             = Enum.Font.Gotham
+            empty.TextXAlignment   = Enum.TextXAlignment.Center
+            empty.LayoutOrder      = 1
+            empty.Parent           = CosmeticList
+            CosmeticList.CanvasSize = UDim2.new(0,0,0,50)
+            return
+        end
+
+        local BATCH = 20
+        local function renderBatch(startIdx)
+            if myId ~= buildId then return end
+
+            local endIdx = math.min(startIdx + BATCH - 1, #filtered)
+            for idx = startIdx, endIdx do
+                if myId ~= buildId then return end
+                local cosmetic = filtered[idx]
+
+                local isEq = selectedWeapon
+                    and equipped[selectedWeapon]
+                    and equipped[selectedWeapon][selectedCategory]
+                    and equipped[selectedWeapon][selectedCategory].Name == cosmetic.Name
+
+                local row = Instance.new("Frame")
+                row.Size             = UDim2.new(1,-2,0,36)
+                row.BackgroundColor3 = isEq and Color3.fromRGB(35,38,62) or C.CARD
+                row.BorderSizePixel  = 0
+                row.LayoutOrder      = idx
+                row.Parent           = CosmeticList
+                corner(row, 6)
+
+                if isEq then
+                    local stripe = Instance.new("Frame")
+                    stripe.Size             = UDim2.new(0,3,0.55,0)
+                    stripe.Position         = UDim2.new(0,0,0.225,0)
+                    stripe.BackgroundColor3 = C.ACCENT
+                    stripe.BorderSizePixel  = 0
+                    stripe.Parent           = row
+                    corner(stripe, 2)
+                end
+
+                local nameLbl = Instance.new("TextLabel")
+                nameLbl.Size             = UDim2.new(1,-108,1,0)
+                nameLbl.Position         = UDim2.new(0,10,0,0)
+                nameLbl.BackgroundTransparency = 1
+                nameLbl.Text             = cosmetic.Name
+                nameLbl.TextSize         = 11
+                nameLbl.TextColor3       = C.TEXT
+                nameLbl.Font             = Enum.Font.Gotham
+                nameLbl.TextTruncate     = Enum.TextTruncate.AtEnd
+                nameLbl.TextXAlignment   = Enum.TextXAlignment.Left
+                nameLbl.Parent           = row
+
+                local favB = Instance.new("TextButton")
+                favB.Size                = UDim2.new(0,26,0,26)
+                favB.Position            = UDim2.new(1,-98,0.5,-13)
+                favB.BackgroundTransparency = 1
+                favB.AutoButtonColor     = false
+                favB.Text               = cosmetic.IsFavorite and "★" or "☆"
+                favB.TextColor3         = cosmetic.IsFavorite and C.GOLD or C.MUTED
+                favB.TextSize           = 17
+                favB.Font               = Enum.Font.GothamBold
+                favB.Parent             = row
+
+                local eqB = Instance.new("TextButton")
+                eqB.Size             = UDim2.new(0,62,0,24)
+                eqB.Position         = UDim2.new(1,-66,0.5,-12)
+                eqB.BackgroundColor3 = isEq and C.ACCENT or C.SUCCESS
+                eqB.Text             = isEq and "Equipped" or "Equip"
+                eqB.TextColor3       = C.TEXT
+                eqB.TextSize         = 10
+                eqB.Font             = Enum.Font.GothamBold
+                eqB.AutoButtonColor  = false
+                eqB.Parent           = row
+                corner(eqB, 5)
+
+                eqB.MouseButton1Click:Connect(function()
+                    if not selectedWeapon then
+                        TweenService:Create(statusBar, TweenInfo.new(0.08), {BackgroundColor3 = Color3.fromRGB(90,30,30)}):Play()
+                        task.delay(0.4, function()
+                            TweenService:Create(statusBar, TweenInfo.new(0.15), {BackgroundColor3 = C.CARD}):Play()
+                        end)
+                        return
+                    end
+                    equipCosmetic(selectedWeapon, selectedCategory, cosmetic.Name)
+                    updateCosmeticList()
+                end)
+
+                favB.MouseButton1Click:Connect(function()
+                    if not selectedWeapon then return end
+                    toggleFavorite(cosmetic.Name)
+                    cosmetic.IsFavorite = not cosmetic.IsFavorite
+                    favB.Text       = cosmetic.IsFavorite and "★" or "☆"
+                    favB.TextColor3 = cosmetic.IsFavorite and C.GOLD or C.MUTED
+                end)
+            end
+
+            CosmeticList.CanvasSize = UDim2.new(0,0,0, #filtered * 40 + 8)
+
+            if endIdx < #filtered then
+                task.defer(function() renderBatch(endIdx + 1) end)
+            end
+        end
+
+        task.defer(function() renderBatch(1) end)
+    end
+
+    -- ════════════════════════════════════════════════════════
+    --  Weapon dropdown
+    -- ════════════════════════════════════════════════════════
+    local weaponItemsBuilt = false
+
+    local function buildWeaponDropdownItems()
+        if weaponItemsBuilt then return end
+        weaponItemsBuilt = true
+
+        if not weaponCache then buildWeaponCache() end
+
+        for idx, wName in ipairs(weaponCache) do
+            local item = Instance.new("TextButton")
+            item.Size                = UDim2.new(1,0,0,30)
+            item.BackgroundTransparency = 1
+            item.BackgroundColor3    = C.BG
+            item.Text                = wName
+            item.TextColor3          = C.MUTED
+            item.TextSize            = 11
+            item.Font                = Enum.Font.Gotham
+            item.AutoButtonColor     = false
+            item.TextTruncate        = Enum.TextTruncate.AtEnd
+            item.ZIndex              = 21
+            item.LayoutOrder         = idx
+            item.Parent              = weaponScroll
+            pad(item, 0, 8, 0, 10)
+
+            item.MouseEnter:Connect(function()
+                if selectedWeapon ~= wName then item.TextColor3 = C.TEXT end
+            end)
+            item.MouseLeave:Connect(function()
+                if selectedWeapon ~= wName then item.TextColor3 = C.MUTED end
+            end)
+
+            item.MouseButton1Click:Connect(function()
+                selectedWeapon = wName
+                WeaponDropdownBtn.Text       = wName
+                WeaponDropdownBtn.TextColor3 = C.TEXT
+                for _, ch in ipairs(weaponScroll:GetChildren()) do
+                    if ch:IsA("TextButton") then
+                        ch.BackgroundTransparency = ch.Text == wName and 0 or 1
+                        ch.TextColor3 = ch.Text == wName and C.TEXT or C.MUTED
+                    end
+                end
+                weaponDropdownOpen = false
+                TweenService:Create(WeaponDropdownFrame, TweenInfo.new(0.12), {
+                    Size = UDim2.new(0,178,0,0)
+                }):Play()
+                task.delay(0.13, function() WeaponDropdownFrame.Visible = false end)
+                updateCosmeticList()
+            end)
+        end
+
+        weaponScroll.CanvasSize = UDim2.new(0,0,0, #weaponCache * 30)
+    end
+
+    weaponDropdownOpen = false
+
+    WeaponDropdownBtn.MouseButton1Click:Connect(function()
+        weaponDropdownOpen = not weaponDropdownOpen
+        if weaponDropdownOpen then
+            buildWeaponDropdownItems()
+
+            -- FIX: defer position read until after layout pass so
+            -- AbsolutePosition is valid (not 0,0 on first open)
+            task.defer(function()
+                if not weaponDropdownOpen then return end
+                local abs  = WeaponDropdownBtn.AbsolutePosition
+                local absS = WeaponDropdownBtn.AbsoluteSize
+                WeaponDropdownFrame.Position = UDim2.new(0, abs.X, 0, abs.Y + absS.Y + 3)
+                WeaponDropdownFrame.Size     = UDim2.new(0,178,0,0)
+                WeaponDropdownFrame.Visible  = true
+                local targetH = math.min(#(weaponCache or {}) * 30, 190)
+                TweenService:Create(WeaponDropdownFrame, TweenInfo.new(0.15, Enum.EasingStyle.Quart), {
+                    Size = UDim2.new(0,178,0,targetH)
+                }):Play()
+            end)
+        else
+            TweenService:Create(WeaponDropdownFrame, TweenInfo.new(0.12), {
+                Size = UDim2.new(0,178,0,0)
+            }):Play()
+            task.delay(0.13, function() WeaponDropdownFrame.Visible = false end)
+        end
+    end)
+
+    -- ════════════════════════════════════════════════════════
+    --  Input handling
+    -- ════════════════════════════════════════════════════════
+    UserInputService.InputBegan:Connect(function(inp, gp)
+        if not gp and inp.KeyCode == TOGGLE_KEY then
+            uiVisible = not uiVisible
+            if uiVisible then
+                MainFrame.Size    = UDim2.new(0,640,0,0)
+                MainFrame.Visible = true
+                TweenService:Create(MainFrame, TweenInfo.new(0.2, Enum.EasingStyle.Quart), {
+                    Size = UDim2.new(0,640,0,420)
+                }):Play()
+                updateCosmeticList()
+            else
+                MainFrame.Visible           = false
+                WeaponDropdownFrame.Visible = false
+                weaponDropdownOpen          = false
+            end
+            return
+        end
+
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 and weaponDropdownOpen then
+            -- Only close if the click was OUTSIDE the dropdown frame.
+            -- task.defer runs after this frame so item clicks fire first.
+            task.defer(function()
+                if not weaponDropdownOpen then return end
+                local mPos = UserInputService:GetMouseLocation()
+                local fPos = WeaponDropdownFrame.AbsolutePosition
+                local fSz  = WeaponDropdownFrame.AbsoluteSize
+                local inside = mPos.X >= fPos.X and mPos.X <= fPos.X + fSz.X
+                           and mPos.Y >= fPos.Y and mPos.Y <= fPos.Y + fSz.Y
+                if not inside then
+                    weaponDropdownOpen = false
+                    TweenService:Create(WeaponDropdownFrame, TweenInfo.new(0.12), {
+                        Size = UDim2.new(0,178,0,0)
+                    }):Play()
+                    task.delay(0.13, function() WeaponDropdownFrame.Visible = false end)
+                end
+            end)
+        end
+    end)
+
+    -- ── Dragging ─────────────────────────────────────────────
+    local dragging, dragStart, startPos
+    titleBar.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging  = true
+            dragStart = inp.Position
+            startPos  = MainFrame.Position
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if dragging and inp.UserInputType == Enum.UserInputType.MouseMovement then
+            local d = inp.Position - dragStart
+            MainFrame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + d.X,
+                startPos.Y.Scale, startPos.Y.Offset + d.Y
+            )
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+    end)
+
+    -- ── Button wiring ────────────────────────────────────────
+    closeBtn.MouseButton1Click:Connect(function()
+        uiVisible                   = false
+        MainFrame.Visible           = false
+        WeaponDropdownFrame.Visible = false
+        weaponDropdownOpen          = false
+    end)
+    minBtn.MouseButton1Click:Connect(function()
+        uiVisible                   = false
+        MainFrame.Visible           = false
+        WeaponDropdownFrame.Visible = false
+        weaponDropdownOpen          = false
+    end)
+    randomBtn.MouseButton1Click:Connect(function()
+        randomizeAllCosmetics()
+        task.delay(0.3, updateCosmeticList)
+    end)
+    clearBtn.MouseButton1Click:Connect(function()
+        equipped  = {}
+        favorites = {}
+        saveConfig()
+        refreshWeaponData()
+        updateCosmeticList()
+    end)
+
+    local searchDebounce
+    searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+        searchQuery = searchBox.Text:lower()
+        if searchDebounce then task.cancel(searchDebounce) end
+        searchDebounce = task.delay(0.2, updateCosmeticList)
+    end)
+
+end  -- createUI()
+
+-- ════════════════════════════════════════════════════════════
+--  LIBRARY HOOKS
+-- ════════════════════════════════════════════════════════════
+pcall(function()
+    CosmeticLibrary.OwnsCosmeticNormally    = function() return true end
+    CosmeticLibrary.OwnsCosmeticUniversally = function() return true end
+    CosmeticLibrary.OwnsCosmeticForWeapon   = function() return true end
+
+    local _oc = CosmeticLibrary.OwnsCosmetic
+    CosmeticLibrary.OwnsCosmetic = function(self, inv, name, weapon)
+        if type(name) == "string" and name:find("MISSING_") then
+            return _oc(self, inv, name, weapon)
+        end
+        return true
+    end
+end)
+
+pcall(function()
+    -- Cache the inventory proxy so we don't allocate+GC a new table
+    -- on every single DataController.Get("CosmeticInventory") call.
+    local cachedInvProxy   = nil
+    local cachedInvSource  = nil  -- reference equality check
+
+    local _og = DataController.Get
+    DataController.Get = function(self, key)
+        local data = _og(self, key)
+        if key == "CosmeticInventory" then
+            if data ~= cachedInvSource then
+                -- Source changed (or first call) — rebuild proxy once
+                local proxy = {}
+                if data then for k,v in pairs(data) do proxy[k]=v end end
+                cachedInvProxy  = setmetatable(proxy, {__index = function() return true end})
+                cachedInvSource = data
+            end
+            return cachedInvProxy
+        end
+        if key == "FavoritedCosmetics" then
+            local result = data and table.clone(data) or {}
+            for weapon, favs in pairs(favorites) do
+                result[weapon] = result[weapon] or {}
+                for name, v in pairs(favs) do result[weapon][name] = v end
+            end
+            return result
+        end
+        return data
+    end
+end)
+
+pcall(function()
+    local _ogwd = DataController.GetWeaponData
+    DataController.GetWeaponData = function(self, weaponName)
+        local data = _ogwd(self, weaponName)
+        if not data then return nil end
+        local merged = {}
+        for k,v in pairs(data) do merged[k] = v end
+        merged.Name = weaponName
+        if equipped[weaponName] then
+            for ct, cd in pairs(equipped[weaponName]) do merged[ct] = cd end
+        end
+        return merged
+    end
+end)
+
+-- ════════════════════════════════════════════════════════════
+--  REMOTE INTERCEPTION
+-- ════════════════════════════════════════════════════════════
+pcall(function()
+    local FighterController
+    pcall(function()
+        FighterController = require(controllers:WaitForChild("FighterController", 5))
+    end)
+
+    local remotes   = ReplicatedStorage:FindFirstChild("Remotes")
+    local dataR     = remotes and remotes:FindFirstChild("Data")
+    local equipR    = dataR   and dataR:FindFirstChild("EquipCosmetic")
+    local favoriteR = dataR   and dataR:FindFirstChild("FavoriteCosmetic")
+
+    -- SAFE weapon tracking at 10 Hz (not every frame) so the scheduler
+    -- is never saturated. Uses task.delay loop instead of Heartbeat.
+    if FighterController then
+        local lastObjectID = nil
+        local function pollWeapon()
+            while true do
+                task.wait(0.1)   -- 10 Hz — plenty for finisher tracking
+                pcall(function()
+                    local fighter = FighterController:GetFighter(player)
+                    if not fighter or not fighter.Items then return end
+                    local activeItem = fighter.ActiveItem or fighter.EquippedItem
+                    if activeItem then
+                        local oid
+                        if type(activeItem.Get) == "function" then
+                            oid = activeItem:Get("ObjectID")
+                        else
+                            oid = activeItem.ObjectID
+                        end
+                        if oid and oid ~= lastObjectID then
+                            lastObjectID   = oid
+                            lastUsedWeapon = activeItem.Name
+                        end
+                        return
+                    end
+                    for _, item in pairs(fighter.Items) do
+                        local active = (item.IsActive or item.IsEquipped)
+                        if active then
+                            local oid
+                            if type(item.Get) == "function" then
+                                oid = item:Get("ObjectID")
+                            else
+                                oid = item.ObjectID
+                            end
+                            if oid and oid ~= lastObjectID then
+                                lastObjectID   = oid
+                                lastUsedWeapon = item.Name
+                            end
+                            break
+                        end
+                    end
+                end)
+            end
+        end
+        task.spawn(pollWeapon)
+    end
+
+    if equipR then
+        local realEquipFire = equipR.FireServer
+        equipR.FireServer = function(self, wName, cType, cName, opts)
+            opts = opts or {}
+            if cName and cName ~= "None" and cName ~= "" then
+                local inv = DataController:Get("CosmeticInventory")
+                if inv and rawget(inv, cName) then
+                    return realEquipFire(self, wName, cType, cName, opts)
+                end
+            end
+            equipped[wName] = equipped[wName] or {}
+            if not cName or cName == "None" or cName == "" then
+                equipped[wName][cType] = nil
+                if not next(equipped[wName]) then equipped[wName] = nil end
+            else
+                local cl = cloneCosmetic(cName, cType, {
+                    inverted      = opts.IsInverted,
+                    favoritesOnly = opts.OnlyUseFavorites,
+                })
+                if cl then equipped[wName][cType] = cl end
+            end
+            task.spawn(function()
+                pcall(function() DataController.CurrentData:Replicate("WeaponInventory") end)
+            end)
+            task.delay(0.3, saveConfig)
+        end
+    end
+
+    if favoriteR then
+        local realFavFire = favoriteR.FireServer
+        favoriteR.FireServer = function(self, weapon, cosName, state)
+            favorites[weapon] = favorites[weapon] or {}
+            favorites[weapon][cosName] = state or nil
+            saveConfig()
+            task.spawn(function()
+                pcall(function() DataController.CurrentData:Replicate("FavoritedCosmetics") end)
+            end)
+        end
+    end
+end)
+
+-- ════════════════════════════════════════════════════════════
+--  VIEWMODEL HOOKS
+-- ════════════════════════════════════════════════════════════
+pcall(function()
+    local ClientItem = require(
+        player.PlayerScripts.Modules.ClientReplicatedClasses.ClientFighter.ClientItem
+    )
+    if not ClientItem or not ClientItem._CreateViewModel then return end
+
+    local _orig = ClientItem._CreateViewModel
+    ClientItem._CreateViewModel = function(self, vmRef)
+        local wName   = self.Name
+        local wPlayer = self.ClientFighter and self.ClientFighter.Player
+        constructingWeapon = (wPlayer == player) and wName or nil
+        if wPlayer == player and equipped[wName] and equipped[wName].Skin and vmRef then
+            pcall(function()
+                local dk = self:ToEnum("Data")
+                local sk = self:ToEnum("Skin")
+                local nk = self:ToEnum("Name")
+                -- FIX: only write if enum keys are valid (non-nil)
+                if dk and sk and nk then
+                    if vmRef[dk] then
+                        vmRef[dk][sk] = equipped[wName].Skin
+                        vmRef[dk][nk] = equipped[wName].Skin.Name
+                    elseif vmRef.Data then
+                        vmRef.Data.Skin = equipped[wName].Skin
+                        vmRef.Data.Name = equipped[wName].Skin.Name
+                    end
+                end
+            end)
+        end
+        local r = _orig(self, vmRef)
+        constructingWeapon = nil
+        return r
+    end
+end)
+
+pcall(function()
+    local ciPath = player.PlayerScripts.Modules.ClientReplicatedClasses.ClientFighter.ClientItem
+    local vmMod  = ciPath:FindFirstChild("ClientViewModel")
+    if not vmMod then return end
+    local CV = require(vmMod)
+
+    if CV.GetWrap then
+        local _gw = CV.GetWrap
+        CV.GetWrap = function(self)
+            local wName   = self.ClientItem and self.ClientItem.Name
+            local wPlayer = self.ClientItem and self.ClientItem.ClientFighter and self.ClientItem.ClientFighter.Player
+            if wName and wPlayer == player and equipped[wName] and equipped[wName].Wrap then
+                return equipped[wName].Wrap
+            end
+            return _gw(self)
+        end
+    end
+
+    -- Cache RC and its enum keys once — require() inside a hot path
+    -- can yield and stall viewmodel construction.
+    local RC_dk, RC_skinKey, RC_wrapKey, RC_charmKey
+    pcall(function()
+        local RC   = require(ReplicatedStorage.Modules.ReplicatedClass)
+        RC_dk      = RC:ToEnum("Data")
+        RC_skinKey = RC:ToEnum("Skin")
+        RC_wrapKey = RC:ToEnum("Wrap")
+        RC_charmKey= RC:ToEnum("Charm")
+    end)
+
+    local _cn = CV.new
+    CV.new = function(repData, ci)
+        local wPlayer = ci.ClientFighter and ci.ClientFighter.Player
+        local wName   = constructingWeapon or ci.Name
+        if wPlayer == player and equipped[wName] then
+            pcall(function()
+                if RC_dk == nil then return end
+                repData[RC_dk] = repData[RC_dk] or {}
+                local cos = equipped[wName]
+                if cos.Skin  and RC_skinKey  ~= nil then repData[RC_dk][RC_skinKey]  = cos.Skin  end
+                if cos.Wrap  and RC_wrapKey  ~= nil then repData[RC_dk][RC_wrapKey]  = cos.Wrap  end
+                if cos.Charm and RC_charmKey ~= nil then repData[RC_dk][RC_charmKey] = cos.Charm end
+            end)
+        end
+        local result = _cn(repData, ci)
+        if wPlayer == player and equipped[wName] and equipped[wName].Wrap and result and result._UpdateWrap then
+            pcall(function() result:_UpdateWrap() end)
+            task.delay(0.1, function()
+                if not result._destroyed then
+                    pcall(function() result:_UpdateWrap() end)
+                end
+            end)
+        end
+        return result
+    end
+end)
+
+pcall(function()
+    if not ItemLibrary then return end
+    local _gi = ItemLibrary.GetViewModelImageFromWeaponData
+    ItemLibrary.GetViewModelImageFromWeaponData = function(self, wd, hi)
+        if not wd then return _gi(self, wd, hi) end
+        local wn = wd.Name
+        local show = (wd.Skin and equipped[wn] and wd.Skin == equipped[wn].Skin)
+                  or (viewingProfile == player and equipped[wn] and equipped[wn].Skin)
+        if show and equipped[wn] and equipped[wn].Skin then
+            local result
+            pcall(function()
+                local si = self.ViewModels[equipped[wn].Skin.Name]
+                if si then result = si[hi and "ImageHighResolution" or "Image"] or si.Image end
+            end)
+            if result then return result end
+        end
+        return _gi(self, wd, hi)
+    end
+end)
+
+pcall(function()
+    local VP = require(player.PlayerScripts.Modules.Pages.ViewProfile)
+    if not VP or not VP.Fetch then return end
+    local _f = VP.Fetch
+    VP.Fetch = function(self, tp) viewingProfile = tp; return _f(self, tp) end
+end)
+
+-- FIX: CE.ReplicateFromServer — copy args into locals immediately so
+-- mutation of the table on the FinisherEffect path cannot race with
+-- another in-flight call sharing the same upvalue.
+pcall(function()
+    local CE = require(player.PlayerScripts.Modules.ClientReplicatedClasses.ClientEntity)
+    if not CE or not CE.ReplicateFromServer then return end
+    local _rfs = CE.ReplicateFromServer
+    CE.ReplicateFromServer = function(self, action, ...)
+        -- Immediately unpack into named locals — no shared table
+        local p1, p2, p3, p4, p5 = ...
+        if action == "FinisherEffect" then
+            local killer  = p3
+            local decoded = killer
+            if type(killer) == "userdata" and EnumLibrary and EnumLibrary.FromEnum then
+                pcall(function() decoded = EnumLibrary:FromEnum(killer) end)
+            end
+            local isUs = tostring(decoded) == player.Name
+                      or tostring(decoded):lower() == player.Name:lower()
+            if isUs and lastUsedWeapon and equipped[lastUsedWeapon] and equipped[lastUsedWeapon].Finisher then
+                local fd = equipped[lastUsedWeapon].Finisher
+                local fe = fd.Enum
+                if not fe and EnumLibrary then
+                    pcall(function() fe = EnumLibrary:ToEnum(fd.Name) end)
+                end
+                if fe then
+                    -- Replace p1 with the finisher enum and forward
+                    return _rfs(self, action, fe, p2, p3, p4, p5)
+                end
+            end
+        end
+        return _rfs(self, action, p1, p2, p3, p4, p5)
+    end
+end)
+
+-- ════════════════════════════════════════════════════════════
+--  SPAWN RANDOMIZER
+--  FIX: wrap in pcall so a bad game state during CharacterAdded
+--  cannot panic the scheduler
+-- ════════════════════════════════════════════════════════════
+player.CharacterAdded:Connect(function()
+    task.wait(1.5)
+    pcall(function()
+        if randomizeOnSpawn then randomizeAllCosmetics() end
+    end)
+end)
+
+-- ════════════════════════════════════════════════════════════
+--  INIT
+-- ════════════════════════════════════════════════════════════
+loadConfig()
+createUI()
+
+pcall(function()
+    game:GetService("StarterGui"):SetCore("SendNotification", {
+        Title    = "Unlock All",
+        Text     = "Loaded — Right Shift to open",
+        Duration = 4,
+    })
+end)
+
+print("[UnlockAll] Ready — Right Shift to toggle UI")
